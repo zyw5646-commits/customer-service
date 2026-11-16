@@ -1,0 +1,71 @@
+import asyncio
+
+import httpx
+from atguigu.app.schemas import CurrentUser
+from atguigu.app.services.auth import encode_token
+from atguigu.app.services.chat import ChatService
+from atguigu.common.event_loop import run_async
+from atguigu.common.settings import get_settings
+from atguigu.infrastructure.db import async_session_factory
+
+
+class AIWorker:
+    def __init__(self):
+        self._settings = get_settings()
+        self._session_factory = async_session_factory
+
+    async def start(self):
+        while True:
+            # print("AIWorker，i am working ...")
+            claimed_turn = await self._process_next_turn()  # 处理轮次核心逻辑
+            if claimed_turn is False:
+                await asyncio.sleep(self._settings.ai_worker_pull_interval_ms / 1000)
+
+    # 轮次核心处理流程
+    async def _process_next_turn(self):
+        async with self._session_factory() as session:
+            # 领取轮次
+            chat_service = ChatService(session)
+            claimed = await chat_service.claim_turn() # todo 领取轮次
+            if claimed is None:
+                return False # 系统中没有有效的轮次，方法直接返回
+            claimed_turn, payload, user_id = claimed
+
+            # 调用ai
+            run_result,error = await self._call_ai_service(payload, user_id) # todo 调用ai服务
+
+            # 处理发件箱(结算修改关联数据)
+            await chat_service.finish_turn(claimed_turn,run_result,chat_service) # todo 结算轮次
+
+            return True
+
+    # 调用aiservice
+    async def _call_ai_service(self, payload, user_id):
+        # print("calling ai_service,远程调用智能体，传入参数，获得ai反馈信息...")
+        user_token = encode_token(CurrentUser(user_id=user_id))
+        internal_service_token = self._settings.internal_service_token
+        # token 一定放到header中
+
+        headers = {
+            "Authorization": f"Bearer {user_token}",
+            "Internal-Service-Token": internal_service_token
+        }
+        # 设置请求超时
+        timeout = httpx.Timeout(self._settings.ai_timeout_seconds,connect=5)
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{self._settings.ai_service_url}/intenal/v1/agent/runs",
+                    headers=headers,
+                    json=payload
+                )
+                response.raise_for_status()
+                return response.json(), None
+        except Exception as e:
+        print(f"_call_ai_service，远程调用失败..:{e}")
+        return None, e
+
+aiworker = AIWorker()
+if __name__ == '__main__':
+    run_async(aiworker.start())
