@@ -1,19 +1,16 @@
-from ctypes import kind
 from datetime import timedelta
-from email import message
-from idlelib import history
 from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atguigu.app.models.enums import MessageRole, ConversationMode, TurnStatus
 from atguigu.app.models.models import Message, Conversation, ConversationTurn
 from atguigu.app.schemas import ChatMessageRequest
 from atguigu.app.services.realtime import RealtimeService
+from atguigu.app.services.admin import HandoffService
 from atguigu.common.settings import get_settings
 from atguigu.common.utils import get_utcnow, get_uid
-from sqlalchemy.util import await_
 
 
 class ChatService:
@@ -22,6 +19,7 @@ class ChatService:
         self._session = session
         self._realtime_service = RealtimeService(session)
         self._settings = get_settings()
+        self._handoff_service = HandoffService(session)
 
     async def process_chat_message(self, payload: ChatMessageRequest, user_id: str):
         print(f"聊天message接口的业务层...session:{self._session}")
@@ -149,11 +147,11 @@ class ChatService:
         claimed_turn.attempts += 1 # 每执行一次轮次，次数+1，限制重试次数
 
         # 组装模型参数payload(载荷)
-        payload:dict[str, Any] = await self._build_request_payload(claimed_turn,conversation) # todo 组装参数
+        payload:dict[str, Any] = await self._build_request_payload(claimed_turn,conversation) #  组装参数
 
         # 提交所有修改
         await self._session.commit()
-        return claimed_turn, None, cast(str,conversation.user_id)
+        return claimed_turn, payload, cast(str,conversation.user_id)
     #此刻当前会话最新的消息id
     async def _get_latest_user_message_id(self, conversation_id):
         print("_get_latest_user_message_id，此刻当前会话最新的消息id...")
@@ -173,10 +171,10 @@ class ChatService:
                                               Message.id > latest_reply_id,
                                               Message.id <= claimed_turn.snapshot_message_id
                                               ).order_by(Message.id)
-        current_stmt = (await self._session.scalars(messages_stmt)).all()
+        current_messages = (await self._session.scalars(messages_stmt)).all()
 
         history_stmt = select(Message).where(Message.conversation_id == conversation.id,
-                                              Message.id < latest_reply_id
+                                              Message.id < current_messages[0].id
                                               ).order_by(Message.id.desc()).limit(30)
         history_messages = reversed((await self._session.scalars(history_stmt)).all())
         return {
@@ -208,15 +206,47 @@ class ChatService:
             if claimed_turn.attempts < self._settings.ai_worker_max_attempts:
                 claimed_turn.status = TurnStatus.COLLECTING
                 claimed_turn.collect_until = get_utcnow() + timedelta(
-                    seconds=self._settings.ai_worker_poll_interval_ms
+                    seconds=self._settings.ai_worker_retry_delay_seconds
                 )
             else:
                 claimed_turn.status = TurnStatus.FAILED
                 await self._save_ai_reply(conversation, {"kind": "error", "text": "AI 客服不可用，请稍后再试"})
-                return
+            await self._session.commit()
+            return
+
+        # 3  正常回复
+        claimed_turn.status = TurnStatus.COMPLETED
+
+        # 4 判断是否转人工
+        if run_result["reply_type"] == "REQUEST_HANDOFF":
+            self._handoff_service.create_handoff(conversation, run_result["handoff_summary"])  # 插入一个工单
+            conversation.mode = ConversationMode.QUEUED
+
+            #正常工作加工单保存message和发件前
+        await self._save_ai_reply(conversation, run_result)
+
+        await self._session.commit()
+
+
     # 此刻当前会话最新的消息id
-    async def _get_latest_user_message_id(self, param):
+    async def _save_ai_reply(self, conversation, run_result):
         print("_get_latest_user_message_id，此刻当前会话最新的消息id...")
-        return None
+        # 保存message
+        message = Message(
+            message_id=get_uid("msg"),
+            conversation_id=conversation.id,
+            role=MessageRole.AI,
+            message_type="text",  # 也可能是object,
+            content=run_result
+        )
+        # 每每有一个新消息入库，会话的过期时间要更新
+        conversation.last_active_at = get_utcnow()
+        self._session.add(message)
+
+        # 保存发件箱
+        self._realtime_service.add_event(
+            message, conversation, notify_user=True,
+            notify_staff=conversation.mode == ConversationMode.QUEUED
+        )
 
 

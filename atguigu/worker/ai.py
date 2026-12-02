@@ -13,29 +13,32 @@ class AIWorker:
     def __init__(self):
         self._settings = get_settings()
         self._session_factory = async_session_factory
+        engine = self._session_factory.kw["bind"]
+        engine.echo = False
 
     async def start(self):
+        print("AI Worker 已启动", flush=True)
         while True:
             # print("AIWorker，i am working ...")
             claimed_turn = await self._process_next_turn()  # 处理轮次核心逻辑
             if claimed_turn is False:
-                await asyncio.sleep(self._settings.ai_worker_pull_interval_ms / 1000)
+                await asyncio.sleep(self._settings.ai_worker_poll_interval_ms / 1000)
 
     # 轮次核心处理流程
     async def _process_next_turn(self):
         async with self._session_factory() as session:
             # 领取轮次
             chat_service = ChatService(session)
-            claimed = await chat_service.claim_turn() # todo 领取轮次
+            claimed = await chat_service.claim_turn() #  领取轮次
             if claimed is None:
                 return False # 系统中没有有效的轮次，方法直接返回
             claimed_turn, payload, user_id = claimed
 
             # 调用ai
-            run_result,error = await self._call_ai_service(payload, user_id) # todo 调用ai服务
+            run_result,error = await self._call_ai_service(payload, user_id) # 调用ai服务
 
             # 处理发件箱(结算修改关联数据)
-            await chat_service.finish_turn(claimed_turn,run_result,chat_service) # todo 结算轮次
+            await chat_service.finish_turn(claimed_turn,run_result,error) # todo 结算轮次
 
             return True
 
@@ -48,23 +51,23 @@ class AIWorker:
 
         headers = {
             "Authorization": f"Bearer {user_token}",
-            "Internal-Service-Token": internal_service_token
+            "X-Internal-Service-Token": internal_service_token
         }
         # 设置请求超时
         timeout = httpx.Timeout(self._settings.ai_timeout_seconds,connect=5)
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                 response = await client.post(
-                    f"{self._settings.ai_service_url}/intenal/v1/agent/runs",
+                    f"{self._settings.ai_service_url}/internal/v1/agent/runs",
                     headers=headers,
                     json=payload
                 )
                 response.raise_for_status()
                 return response.json(), None
         except Exception as e:
-        print(f"_call_ai_service，远程调用失败..:{e}")
-        return None, e
+            print(f"_call_ai_service，远程调用失败..:{e}")
+            return None, e
 
 aiworker = AIWorker()
 if __name__ == '__main__':

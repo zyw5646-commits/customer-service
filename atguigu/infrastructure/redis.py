@@ -1,3 +1,5 @@
 import redis.asyncio as redis
 
-redis_client = redis.Redis(host='192.168.222.66', port=6379, db=0, decode_responses=True)
+from atguigu.common.settings import get_settings
+
+redis_client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
